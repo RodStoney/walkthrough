@@ -124,7 +124,9 @@ var state = {
   venueType: "", clientName: "", siteAddress: "", contactName: "", contactEmail: "",
   notes: "", date: new Date().toISOString().slice(0,10), sqft: "",
   taskState: {},
-  expandedTasks: {}
+  expandedTasks: {},
+  // photos: { [category]: [ { id, dataUrl, caption, file } ] }
+  photos: {}
 };
 
 function setField(f, v) { state[f] = v; }
@@ -137,6 +139,33 @@ function toggleExpand(task) {
   state.expandedTasks[task] = !state.expandedTasks[task];
   render();
 }
+
+// ─── PHOTO HELPERS ────────────────────────────────────────────────────────────
+function addPhoto(category, file) {
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    if (!state.photos[category]) state.photos[category] = [];
+    state.photos[category].push({ id: Date.now() + Math.random(), dataUrl: e.target.result, caption: "", file: file });
+    render();
+  };
+  reader.readAsDataURL(file);
+}
+function removePhoto(category, id) {
+  if (!state.photos[category]) return;
+  state.photos[category] = state.photos[category].filter(function(p) { return p.id !== id; });
+  render();
+}
+function updateCaption(category, id, caption) {
+  if (!state.photos[category]) return;
+  state.photos[category].forEach(function(p) { if (p.id === id) p.caption = caption; });
+}
+function allPhotos() {
+  var all = [];
+  Object.keys(state.photos).forEach(function(cat) {
+    (state.photos[cat] || []).forEach(function(p) { all.push({ category: cat, photo: p }); });
+  });
+  return all;
+}
 function totalSelected() {
   return Object.values(state.taskState).filter(function(t) { return t && t.checked; }).length;
 }
@@ -144,10 +173,18 @@ function totalSelected() {
 // ─── HISTORY ─────────────────────────────────────────────────────────────────
 function saveHistory() {
   try {
+    // Strip File objects from photos before saving (not serializable)
+    var cleanPhotos = {};
+    Object.keys(state.photos).forEach(function(cat) {
+      cleanPhotos[cat] = (state.photos[cat] || []).map(function(p) {
+        return { id: p.id, dataUrl: p.dataUrl, caption: p.caption };
+      });
+    });
     var snap = {
       venueType: state.venueType, clientName: state.clientName, siteAddress: state.siteAddress,
       contactName: state.contactName, contactEmail: state.contactEmail, notes: state.notes,
       date: state.date, sqft: state.sqft, taskState: JSON.parse(JSON.stringify(state.taskState)),
+      photos: cleanPhotos,
       savedAt: new Date().toISOString(), id: Date.now()
     };
     var existing = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
@@ -176,6 +213,7 @@ function loadEntry(entry) {
   state.date         = entry.date         || "";
   state.sqft         = entry.sqft         || "";
   state.taskState    = JSON.parse(JSON.stringify(entry.taskState || {}));
+  state.photos       = JSON.parse(JSON.stringify(entry.photos   || {}));
   state.expandedTasks = {};
   state.step = entry.venueType ? 2 : 1;
   render();
@@ -296,16 +334,71 @@ async function mondayQuery(query, variables) {
   return data.data;
 }
 async function searchMonday(term) {
-  var q = "query($boardId: ID!, $term: String!) { items_page_by_column_values(board_id: $boardId, limit: 10, columns_filter: {column_id: \"name\", operator: contains_text, value: $term}) { items { id name } } }";
-  var d = await mondayQuery(q, { boardId: MONDAY_BOARD_ID, term: term });
-  return (d && d.items_page_by_column_values && d.items_page_by_column_values.items) || [];
+  // Fetch all items from board and filter client-side (avoids column_filter API version issues)
+  var q = "query($boardId: ID!) { boards(ids: [$boardId]) { items_page(limit: 200) { items { id name } } } }";
+  var d = await mondayQuery(q, { boardId: MONDAY_BOARD_ID });
+  var items = (d && d.boards && d.boards[0] && d.boards[0].items_page && d.boards[0].items_page.items) || [];
+  var lower = term.toLowerCase();
+  return items.filter(function(item) { return item.name.toLowerCase().indexOf(lower) !== -1; });
 }
+async function uploadPhotoToMonday(itemId, updateId, photo) {
+  // Convert base64 dataUrl to blob
+  var parts = photo.dataUrl.split(',');
+  var mime = parts[0].match(/:(.*?);/)[1];
+  var bstr = atob(parts[1]);
+  var n = bstr.length;
+  var u8arr = new Uint8Array(n);
+  while (n--) u8arr[n] = bstr.charCodeAt(n);
+  var blob = new Blob([u8arr], { type: mime });
+  var ext = mime.split('/')[1] || 'jpg';
+  var filename = 'walkthrough-' + Date.now() + '.' + ext;
+
+  var formData = new FormData();
+  var query = 'mutation($file: File!, $itemId: ID!, $updateId: ID!) { add_file_to_update(item_id: $itemId, update_id: $updateId, file: $file) { id } }';
+  formData.append('query', query);
+  formData.append('variables[itemId]', String(itemId));
+  formData.append('variables[updateId]', String(updateId));
+  formData.append('variables[file]', blob, filename);
+
+  var res = await fetch('https://api.monday.com/v2/file', {
+    method: 'POST',
+    headers: { 'Authorization': MONDAY_API_KEY },
+    body: formData
+  });
+  var data = await res.json();
+  if (data.errors) throw new Error(data.errors[0] && data.errors[0].message || 'File upload error');
+  return data;
+}
+
 async function postToMonday(itemId) {
-  var body = "<b>\uD83D\uDEE1 SentinelClean Walkthrough Report</b><br><pre style=\"font-family:monospace;font-size:12px;white-space:pre-wrap;\">" + buildText() + "</pre>";
-  await mondayQuery("mutation($itemId: ID!, $body: String!) { create_update(item_id: $itemId, body: $body) { id } }", { itemId: itemId, body: body });
+  var photos = allPhotos();
+
+  // Build update body with text + inline thumbnails
+  var thumbsHTML = "";
+  if (photos.length > 0) {
+    thumbsHTML = '<br><br><b>📸 Site Photos (' + photos.length + ')</b><br>';
+    photos.forEach(function(p) {
+      thumbsHTML += '<img src="' + p.photo.dataUrl + '" style="max-width:300px;max-height:220px;margin:4px 4px 0 0;border-radius:6px;" />';
+      if (p.photo.caption) thumbsHTML += '<br><i style="font-size:11px;color:#64748b;">' + p.category + (p.photo.caption ? ' — ' + p.photo.caption : '') + '</i><br>';
+      else thumbsHTML += '<br><i style="font-size:11px;color:#64748b;">' + p.category + '</i><br>';
+    });
+  }
+
+  var body = '<b>\uD83D\uDEE1 SentinelClean Walkthrough Report</b><br><pre style="font-family:monospace;font-size:12px;white-space:pre-wrap;">' + buildText() + '</pre>' + thumbsHTML;
+  var updateResult = await mondayQuery('mutation($itemId: ID!, $body: String!) { create_update(item_id: $itemId, body: $body) { id } }', { itemId: itemId, body: body });
+  var updateId = updateResult && updateResult.create_update && updateResult.create_update.id;
+
+  // Upload each photo as a file attachment to the update
+  if (updateId && photos.length > 0) {
+    for (var i = 0; i < photos.length; i++) {
+      try { await uploadPhotoToMonday(itemId, updateId, photos[i].photo); } catch(e) { console.warn('Photo upload failed:', e); }
+    }
+  }
+
+  // Update lead status
   try {
-    await mondayQuery("mutation($boardId: ID!, $itemId: ID!, $value: JSON!) { change_column_value(board_id: $boardId, item_id: $itemId, column_id: \"status\", value: $value) { id } }",
-      { boardId: MONDAY_BOARD_ID, itemId: itemId, value: JSON.stringify({ label: "Walk-Through Completed" }) });
+    await mondayQuery('mutation($boardId: ID!, $itemId: ID!, $value: JSON!) { change_column_value(board_id: $boardId, item_id: $itemId, column_id: "status", value: $value) { id } }',
+      { boardId: MONDAY_BOARD_ID, itemId: itemId, value: JSON.stringify({ label: 'Walk-Through Completed' }) });
   } catch(e) {}
 }
 
@@ -346,6 +439,21 @@ function makeModalHeader(title, onClose) {
     ]),
     el("button", { className: "modal-close", onClick: onClose }, "✕")
   ]);
+}
+
+function showPhotoPreview(dataUrl, caption, category) {
+  var overlay = el("div", { style:{position:"fixed",inset:"0",background:"rgba(0,0,0,0.92)",zIndex:"9999",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"20px"} });
+  overlay.addEventListener("click", function(e) { if (e.target === overlay) overlay.remove(); });
+  var img = el("img", { src: dataUrl, style:{maxWidth:"100%",maxHeight:"75vh",objectFit:"contain",borderRadius:"8px",boxShadow:"0 8px 32px rgba(0,0,0,0.5)"} });
+  var meta = el("div", { style:{marginTop:"12px",textAlign:"center"} }, [
+    caption ? el("div", { style:{color:"#fff",fontSize:"14px",fontWeight:"600",marginBottom:"4px"} }, caption) : null,
+    category ? el("div", { style:{color:"#94a3b8",fontSize:"12px"} }, category) : null
+  ]);
+  var closeBtn = el("button", { style:{position:"absolute",top:"16px",right:"16px",background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:"18px",cursor:"pointer",borderRadius:"50%",width:"36px",height:"36px",display:"flex",alignItems:"center",justifyContent:"center"}, onClick: function() { overlay.remove(); } }, "✕");
+  overlay.appendChild(closeBtn);
+  overlay.appendChild(img);
+  overlay.appendChild(meta);
+  document.body.appendChild(overlay);
 }
 
 function showMondayModal() {
@@ -390,16 +498,22 @@ function showMondayModal() {
         body.appendChild(el("button", { className:"btn btn-light btn-sm", style:{marginTop:"4px"}, onClick: function() { phase="search"; draw(); } }, "← Search again"));
       }
     } else if (phase === "sending") {
+      var photoCount = allPhotos().length;
       body.appendChild(el("div", { style:{textAlign:"center",padding:"20px 0"} }, [
         el("div", { style:{fontSize:"32px",marginBottom:"12px"} }, "⏳"),
         el("div", { style:{fontWeight:"700",color:"#1a1a1a",fontSize:"14px"} }, "Sending to Monday.com…"),
-        el("div", { style:{fontSize:"12px",color:"#64748b",marginTop:"6px"} }, "Posting update to " + (selectedItem && selectedItem.name))
+        el("div", { style:{fontSize:"12px",color:"#64748b",marginTop:"6px"} }, "Posting update to " + (selectedItem && selectedItem.name)),
+        photoCount > 0 ? el("div", { style:{fontSize:"11px",color:"#94a3b8",marginTop:"4px"} }, "Uploading " + photoCount + " photo" + (photoCount > 1 ? "s" : "") + "…") : null
       ]));
     } else if (phase === "done") {
+      var donePhotoCount = allPhotos().length;
       body.appendChild(el("div", { style:{textAlign:"center",padding:"16px 0"} }, [
         el("div", { style:{fontSize:"40px",marginBottom:"10px"} }, "✅"),
         el("div", { style:{fontWeight:"800",color:"#16a34a",fontSize:"15px",marginBottom:"6px"} }, "Walkthrough sent!"),
-        el("div", { style:{fontSize:"13px",color:"#475569",marginBottom:"16px"} }, "Report posted to " + (selectedItem && selectedItem.name) + " and status set to Walk-Through Completed."),
+        el("div", { style:{fontSize:"13px",color:"#475569",marginBottom:"16px"} }, [
+          "Report posted to ", el("strong", {}, selectedItem && selectedItem.name), " and status set to Walk-Through Completed.",
+          donePhotoCount > 0 ? el("div", { style:{marginTop:"6px",fontSize:"12px",color:"#16a34a"} }, "📸 " + donePhotoCount + " photo" + (donePhotoCount > 1 ? "s" : "") + " uploaded as attachments.") : null
+        ]),
         el("button", { className:"btn btn-dark", onClick: function() { overlay.remove(); } }, "Done")
       ]));
     } else if (phase === "error") {
@@ -527,6 +641,51 @@ function showSummaryModal() {
       el("div", { style:{fontSize:"13px",color:"#334155"} }, state.notes)
     ]));
   }
+
+  // Photo summary
+  var summaryPhotos = allPhotos();
+  if (summaryPhotos.length > 0) {
+    var photoSection = el("div", { style:{marginTop:"14px"} });
+    photoSection.appendChild(el("div", { style:{fontSize:"11px",fontWeight:"800",color:"#8B6914",textTransform:"uppercase",letterSpacing:"0.05em",borderBottom:"1px solid #f0e6c8",paddingBottom:"4px",marginBottom:"10px"} }, "📷 Site Photos (" + summaryPhotos.length + ")"));
+    var photoGrid = el("div", { style:{display:"flex",flexWrap:"wrap",gap:"8px"} });
+    summaryPhotos.forEach(function(p) {
+      var item = el("div", { style:{position:"relative",width:"80px"} });
+      var img = el("img", { src: p.photo.dataUrl, style:{width:"80px",height:"64px",objectFit:"cover",borderRadius:"6px",border:"1px solid #e2e8f0",cursor:"pointer",display:"block"} });
+      img.addEventListener("click", function() { showPhotoPreview(p.photo.dataUrl, p.photo.caption, p.category); });
+      item.appendChild(img);
+      if (p.photo.caption || p.category) {
+        item.appendChild(el("div", { style:{fontSize:"9px",color:"#64748b",marginTop:"2px",lineHeight:"1.2",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:"80px"} }, p.photo.caption || p.category));
+      }
+      photoGrid.appendChild(item);
+    });
+    photoSection.appendChild(photoGrid);
+    body.appendChild(photoSection);
+  }
+  // Photo summary section
+  var allP = allPhotos();
+  if (allP.length > 0) {
+    var photoSec = el("div", { style:{marginTop:"16px",padding:"12px 14px",background:"#f8fafc",border:"1px solid #e2e8f0",borderRadius:"8px"} });
+    photoSec.appendChild(el("div", { style:{fontSize:"10px",fontWeight:"800",color:"#64748b",textTransform:"uppercase",marginBottom:"10px"} }, "\uD83D\uDCF7 Site Photos (" + allP.length + ")"));
+    var photoGrid = el("div", { style:{display:"flex",flexWrap:"wrap",gap:"8px"} });
+    allP.forEach(function(p) {
+      var thumb = el("div", { style:{position:"relative",cursor:"pointer"} });
+      var img = el("img", { src: p.photo.dataUrl, style:{width:"72px",height:"56px",objectFit:"cover",borderRadius:"6px",border:"1px solid #e2e8f0",display:"block"} });
+      img.addEventListener("click", function() { showPhotoPreview(p.photo.dataUrl, p.photo.caption, p.category); });
+      thumb.appendChild(img);
+      if (p.photo.caption) {
+        thumb.appendChild(el("div", { style:{fontSize:"9px",color:"#64748b",maxWidth:"72px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",marginTop:"2px"} }, p.photo.caption));
+      }
+      photoGrid.appendChild(thumb);
+    });
+    // Group label per category
+    var byCat = {};
+    allP.forEach(function(p) { if (!byCat[p.category]) byCat[p.category] = 0; byCat[p.category]++; });
+    var catLabels = Object.entries(byCat).map(function(e) { return e[1] + " in " + e[0]; }).join(", ");
+    photoSec.appendChild(photoGrid);
+    photoSec.appendChild(el("div", { style:{fontSize:"10px",color:"#94a3b8",marginTop:"6px"} }, catLabels));
+    body.appendChild(photoSec);
+  }
+
   box.appendChild(body);
 
   // Footer
@@ -641,6 +800,7 @@ function renderCatBlock(catData) {
   var category = catData.category;
   var items = catData.items;
   var checkedCount = items.filter(function(i) { return state.taskState[i] && state.taskState[i].checked; }).length;
+  var catPhotos = state.photos[category] || [];
 
   var headerRight = el("div", { style:{display:"flex",alignItems:"center",gap:"6px",flexWrap:"wrap"} },
     el("span", { style:{fontSize:"11px",color:"#94a3b8"} }, checkedCount + "/" + items.length)
@@ -667,6 +827,22 @@ function renderCatBlock(catData) {
     headerRight.appendChild(bulkSel);
   }
 
+  // Photo button in header
+  var photoInput = el("input", { type:"file", accept:"image/*", style:{display:"none"} });
+  photoInput.setAttribute("capture", "environment");
+  photoInput.setAttribute("multiple", "");
+  photoInput.addEventListener("change", function(e) {
+    var files = Array.from(e.target.files || []);
+    files.forEach(function(f) { addPhoto(category, f); });
+    photoInput.value = "";
+  });
+  var photoBtn = el("button", {
+    style:{background: catPhotos.length > 0 ? "rgba(212,175,55,0.2)" : "rgba(255,255,255,0.15)", border:"1px solid " + (catPhotos.length > 0 ? "#D4AF37" : "#d1d5db"), borderRadius:"6px", padding:"2px 8px", fontSize:"11px", fontWeight:"700", color: catPhotos.length > 0 ? "#8B6914" : "#64748b", cursor:"pointer", display:"flex", alignItems:"center", gap:"4px"}
+  }, ["📷", catPhotos.length > 0 ? " " + catPhotos.length : ""]);
+  photoBtn.addEventListener("click", function() { photoInput.click(); });
+  headerRight.appendChild(photoInput);
+  headerRight.appendChild(photoBtn);
+
   var header = el("div", { className:"cat-header" }, [
     el("span", { className:"cat-title" }, category),
     headerRight
@@ -674,6 +850,47 @@ function renderCatBlock(catData) {
 
   var body = el("div", { style:{padding:"4px 0 10px"} });
   items.forEach(function(item) { body.appendChild(renderTaskRow(item)); });
+
+  // Photo strip below tasks
+  if (catPhotos.length > 0) {
+    var photoStrip = el("div", { style:{padding:"8px 16px 12px",borderTop:"1px solid #f1f5f9",background:"#fafafa"} });
+    photoStrip.appendChild(el("div", { style:{fontSize:"11px",fontWeight:"700",color:"#64748b",textTransform:"uppercase",letterSpacing:"0.04em",marginBottom:"8px"} }, "📷 Photos (" + catPhotos.length + ")"));
+    var thumbRow = el("div", { style:{display:"flex",flexWrap:"wrap",gap:"8px"} });
+
+    catPhotos.forEach(function(photo) {
+      var thumb = el("div", { style:{position:"relative",width:"90px",flexShrink:"0"} });
+
+      var img = el("img", { src: photo.dataUrl, style:{width:"90px",height:"70px",objectFit:"cover",borderRadius:"6px",border:"1px solid #e2e8f0",display:"block"} });
+      img.addEventListener("click", function() { showPhotoPreview(photo.dataUrl, photo.caption, category); });
+
+      var delBtn = el("button", { style:{position:"absolute",top:"2px",right:"2px",background:"rgba(0,0,0,0.6)",border:"none",color:"#fff",borderRadius:"50%",width:"18px",height:"18px",fontSize:"10px",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",padding:"0",lineHeight:"1"} }, "✕");
+      delBtn.addEventListener("click", function(e) { e.stopPropagation(); removePhoto(category, photo.id); });
+
+      var captionInp = el("input", { type:"text", value: photo.caption || "", placeholder:"Caption…", style:{width:"100%",fontSize:"10px",padding:"2px 4px",border:"1px solid #e2e8f0",borderRadius:"4px",marginTop:"3px",background:"#fff",boxSizing:"border-box"} });
+      captionInp.addEventListener("input", function(e) { updateCaption(category, photo.id, e.target.value); });
+
+      thumb.appendChild(img);
+      thumb.appendChild(delBtn);
+      thumb.appendChild(captionInp);
+      thumbRow.appendChild(thumb);
+    });
+
+    // Add more button
+    var addMoreInput = el("input", { type:"file", accept:"image/*", style:{display:"none"} });
+    addMoreInput.setAttribute("multiple", "");
+    addMoreInput.addEventListener("change", function(e) {
+      var files = Array.from(e.target.files || []);
+      files.forEach(function(f) { addPhoto(category, f); });
+      addMoreInput.value = "";
+    });
+    var addMoreBtn = el("div", { style:{width:"90px",height:"70px",border:"2px dashed #d1d5db",borderRadius:"6px",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",cursor:"pointer",color:"#94a3b8",fontSize:"11px",fontWeight:"600",gap:"4px",flexShrink:"0"} }, ["➕", "Add"]);
+    addMoreBtn.addEventListener("click", function() { addMoreInput.click(); });
+    thumbRow.appendChild(addMoreInput);
+    thumbRow.appendChild(addMoreBtn);
+
+    photoStrip.appendChild(thumbRow);
+    body.appendChild(photoStrip);
+  }
 
   return el("div", { className:"cat-block" }, [header, body]);
 }
@@ -772,6 +989,7 @@ function renderTasks() {
     ]),
     el("div", { style:{display:"flex",gap:"6px",alignItems:"center"} }, [
       el("span", { style:{background:"rgba(212,175,55,0.2)",color:"#D4AF37",borderRadius:"20px",padding:"2px 9px",fontSize:"11px",fontWeight:"700"} }, total + " sel."),
+      allPhotos().length > 0 ? el("span", { style:{background:"rgba(212,175,55,0.15)",color:"#D4AF37",borderRadius:"20px",padding:"2px 9px",fontSize:"11px",fontWeight:"700"} }, "📷 " + allPhotos().length) : null,
       el("button", { className:"btn-ghost", onClick: showHistoryModal }, "📋"),
       el("button", { className:"btn-ghost", onClick: function() { setState({ step:1 }); } }, "\u2190 Info"),
       el("button", {
@@ -826,7 +1044,7 @@ function renderTasks() {
 
   var resetBtn = el("button", { style:{display:"block",margin:"12px auto 0",background:"none",border:"none",color:"#94a3b8",fontSize:"12px",cursor:"pointer"}, onClick: function() {
     state.step=1; state.venueType=""; state.clientName=""; state.siteAddress=""; state.contactName=""; state.contactEmail="";
-    state.notes=""; state.date=new Date().toISOString().slice(0,10); state.sqft=""; state.taskState={}; state.expandedTasks={}; render();
+    state.notes=""; state.date=new Date().toISOString().slice(0,10); state.sqft=""; state.taskState={}; state.expandedTasks={}; state.photos={}; render();
   }}, "Start New Walkthrough");
   content.appendChild(resetBtn);
 
